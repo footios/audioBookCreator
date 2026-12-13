@@ -1,0 +1,6 @@
+{
+  "name": "Εκφώνηση — Φωνητική Ανάγνωση Κειμένου",
+  "description": "Μετατρέψτε κάθε κείμενο σε καθαρή, φυσική φωνητική αφήγηση ή διαλογική ακρόαση με προσαρμόσιμη φωνή, ύφος και ρυθμό.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
