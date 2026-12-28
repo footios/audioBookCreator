@@ -102,9 +102,59 @@ function parseApiError(err: unknown): { status: number; message: string } {
   };
 }
 
+function isRetryableError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err);
+  const statusMatch =
+    typeof err === "object" && err !== null && "status" in err
+      ? Number((err as { status?: number }).status)
+      : NaN;
+
+  if (statusMatch === 400 || statusMatch === 401 || statusMatch === 403 || statusMatch === 404) {
+    return false;
+  }
+  if (
+    raw.includes("API_KEY_INVALID") ||
+    raw.includes("PERMISSION_DENIED") ||
+    raw.includes("INVALID_ARGUMENT") ||
+    raw.includes("NOT_FOUND")
+  ) {
+    return false;
+  }
+  return (
+    statusMatch === 429 ||
+    statusMatch === 500 ||
+    statusMatch === 502 ||
+    statusMatch === 503 ||
+    statusMatch === 504 ||
+    raw.includes("RESOURCE_EXHAUSTED") ||
+    raw.includes("UNAVAILABLE") ||
+    raw.includes("DEADLINE_EXCEEDED") ||
+    raw.includes("ECONNRESET") ||
+    raw.includes("ETIMEDOUT") ||
+    raw.includes("fetch failed")
+  );
+}
+
+async function withRetry<T>(fn: () => Promise<T>, maxRetries = 3): Promise<T> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      if (attempt === maxRetries || !isRetryableError(err)) {
+        throw err;
+      }
+      const delayMs = 1000 * Math.pow(2, attempt) + Math.floor(Math.random() * 400);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  throw lastErr;
+}
+
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: "2mb" }));
+  app.use(express.json({ limit: "4mb" }));
 
   app.get("/api/health", (_req: Request, res: Response) => {
     res.json({ ok: true });
@@ -147,28 +197,30 @@ async function startServer() {
             ? body.style.trim().slice(0, 240)
             : undefined;
 
-        const response = await ttsAi.models.generateContent({
-          model: "gemini-3.8-flash-lite-tts",
-          contents: [
-            {
-              role: "user",
-              parts: [
-                {
-                  text,
-                  ...(style ? { speechMetadata: { style } } : {}),
+        const response = await withRetry(() =>
+          ttsAi.models.generateContent({
+            model: "gemini-3.8-flash-lite-tts",
+            contents: [
+              {
+                role: "user",
+                parts: [
+                  {
+                    text,
+                    ...(style ? { speechMetadata: { style } } : {}),
+                  },
+                ],
+              },
+            ],
+            config: {
+              responseModalities: ["AUDIO"],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName },
                 },
-              ],
-            },
-          ],
-          config: {
-            responseModalities: ["AUDIO"],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName },
               },
             },
-          },
-        });
+          })
+        );
 
         const base64Audio =
           response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
@@ -231,36 +283,38 @@ async function startServer() {
         };
       });
 
-      const response = await ttsAi.models.generateContent({
-        model: "gemini-3.8-flash-tts",
-        contents: [
-          {
-            role: "user",
-            parts,
-          },
-        ],
-        config: {
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            multiSpeakerVoiceConfig: {
-              speakerVoiceConfigs: [
-                {
-                  speaker: speakerAName,
-                  voiceConfig: {
-                    prebuiltVoiceConfig: { voiceName: voiceA },
+      const response = await withRetry(() =>
+        ttsAi.models.generateContent({
+          model: "gemini-3.8-flash-tts",
+          contents: [
+            {
+              role: "user",
+              parts,
+            },
+          ],
+          config: {
+            responseModalities: ["AUDIO"],
+            speechConfig: {
+              multiSpeakerVoiceConfig: {
+                speakerVoiceConfigs: [
+                  {
+                    speaker: speakerAName,
+                    voiceConfig: {
+                      prebuiltVoiceConfig: { voiceName: voiceA },
+                    },
                   },
-                },
-                {
-                  speaker: speakerBName,
-                  voiceConfig: {
-                    prebuiltVoiceConfig: { voiceName: voiceB },
+                  {
+                    speaker: speakerBName,
+                    voiceConfig: {
+                      prebuiltVoiceConfig: { voiceName: voiceB },
+                    },
                   },
-                },
-              ],
+                ],
+              },
             },
           },
-        },
-      });
+        })
+      );
 
       const base64Audio =
         response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
@@ -306,9 +360,10 @@ async function startServer() {
     const nameB = speakerB?.trim() || "Νίκος";
 
     try {
-      const response = await ai.models.generateContent({
-        model: "gemini-4-hydrogen",
-        contents: `Μετάτρεψε το παρακάτω κείμενο σε φυσικό, ζωντανό διάλογο στα Ελληνικά ανάμεσα σε δύο ομιλητές (${nameA} και ${nameB}) ώστε να διαβαστεί ευχάριστα σε φωνητική ακρόαση. Κράτησε πιστά το νόημα και τις πληροφορίες του κειμένου.\n\nΚείμενο:\n${cleanText.slice(0, 8000)}`,
+      const response = await withRetry(() =>
+        ai.models.generateContent({
+          model: "gemini-4-hydrogen",
+          contents: `Μετάτρεψε το παρακάτω κείμενο σε φυσικό, ζωντανό διάλογο στα Ελληνικά ανάμεσα σε δύο ομιλητές (${nameA} και ${nameB}) ώστε να διαβαστεί ευχάριστα σε φωνητική ακρόαση. Κράτησε πιστά το νόημα και τις πληροφορίες του κειμένου.\n\nΚείμενο:\n${cleanText.slice(0, 45000)}`,
         config: {
           responseMimeType: "application/json",
           responseSchema: {
@@ -335,7 +390,8 @@ async function startServer() {
             required: ["turns"],
           },
         },
-      });
+      })
+      );
 
       const parsed = JSON.parse((response.text ?? "{}").trim()) as {
         turns?: DialogueTurn[];

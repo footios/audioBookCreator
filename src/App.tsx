@@ -30,13 +30,14 @@ import type {
 import {
   base64ToUint8Array,
   countWords,
+  encodeClipsToMp3Async,
   estimateReadingSeconds,
   estimateWavDurationSec,
   formatFileSize,
   formatTime,
   mergeWavClips,
-  mergeWavClipsToMp3,
   parseDialogueTurns,
+  splitDialogueTurnsIntoChunks,
   splitTextIntoChunks,
 } from "./utils/audioUtils";
 
@@ -75,6 +76,7 @@ export default function App() {
     filename: string;
   } | null>(null);
   const [isEncodingMp3, setIsEncodingMp3] = useState<boolean>(false);
+  const [mp3Progress, setMp3Progress] = useState<number>(0);
 
   // Voice preview state
   const [previewingVoice, setPreviewingVoice] = useState<VoiceId | null>(null);
@@ -103,6 +105,7 @@ export default function App() {
   const generationSessionRef = useRef<number>(0);
   const waitingForNextRef = useRef<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const activeParagraphRef = useRef<HTMLDivElement | null>(null);
 
   // Derived text metrics
   const wordCount = useMemo(() => countWords(text), [text]);
@@ -114,16 +117,15 @@ export default function App() {
   const plannedChunks = useMemo(() => {
     if (!text.trim()) return [];
     if (mode === "dialogue") {
-      // Group dialogue turns in batches of up to 16 turns for smooth synthesis
-      const turns = parseDialogueTurns(text, speakerAName, speakerBName);
-      const groups: string[] = [];
-      for (let i = 0; i < turns.length; i += 16) {
-        const slice = turns.slice(i, i + 16);
-        groups.push(slice.map((t) => `${t.speaker}: ${t.text}`).join("\n"));
-      }
-      return groups;
+      return splitDialogueTurnsIntoChunks(
+        text,
+        speakerAName,
+        speakerBName,
+        12,
+        1750
+      );
     }
-    return splitTextIntoChunks(text, 850);
+    return splitTextIntoChunks(text, 1750);
   }, [text, mode, speakerAName, speakerBName]);
 
   const activeStylePrompt = useMemo(() => {
@@ -152,14 +154,29 @@ export default function App() {
     return prior + currentTime;
   }, [segments, activeSegmentIndex, currentTime]);
 
-  // Persist history changes
+  // Persist history changes safely (trim oldest entries if localStorage quota is tight)
   useEffect(() => {
-    try {
-      localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(history));
-    } catch {
-      // Ignore storage quota errors
+    let items = [...history];
+    while (items.length >= 0) {
+      try {
+        localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(items));
+        break;
+      } catch {
+        if (items.length === 0) break;
+        items = items.slice(0, items.length - 1);
+      }
     }
   }, [history]);
+
+  // Smoothly keep the active paragraph visible while reading long texts
+  useEffect(() => {
+    if (viewTab === "read" && isPlaying && activeParagraphRef.current) {
+      activeParagraphRef.current.scrollIntoView({
+        behavior: "smooth",
+        block: "nearest",
+      });
+    }
+  }, [activeSegmentIndex, viewTab, isPlaying]);
 
   // Clean up object URLs on unmount or when segments reset
   const revokeSegments = useCallback((segs: AudioSegment[]) => {
@@ -336,9 +353,9 @@ export default function App() {
     ]
   );
 
-  // Core synthesis runner: generates all segments and encodes an offline MP3 file
+  // Core synthesis runner: generates all segments (with resume & 2x concurrency) and encodes offline MP3
   const runSynthesis = useCallback(
-    async (autoPlay: boolean) => {
+    async (autoPlay: boolean, resumeExisting = false) => {
       if (!text.trim()) {
         setErrorMessage("Εισάγετε ή επικολλήστε ένα κείμενο για ακρόαση.");
         return;
@@ -349,14 +366,16 @@ export default function App() {
         setPreviewingVoice(null);
       }
 
-      // If already synthesized and user clicked Listen, toggle play/pause
-      if (
+      const matchesCurrentText =
         segments.length > 0 &&
         segments.length === plannedChunks.length &&
-        segments.every(
-          (s, idx) => s.text === plannedChunks[idx] && s.status === "ready"
-        )
-      ) {
+        segments.every((s, idx) => s.text === plannedChunks[idx]);
+
+      const allReady =
+        matchesCurrentText && segments.every((s) => s.status === "ready");
+
+      // If already synthesized and user clicked Listen, toggle play/pause
+      if (allReady) {
         if (autoPlay) {
           const audioEl = audioRef.current;
           if (audioEl) {
@@ -377,82 +396,151 @@ export default function App() {
         return;
       }
 
+      const canResume =
+        resumeExisting &&
+        matchesCurrentText &&
+        segments.some((s) => s.status === "ready");
+
       const sessionId = ++generationSessionRef.current;
       setErrorMessage(null);
       setViewTab("read");
-      setIsPlaying(false);
-      setCurrentTime(0);
-      setSegmentDuration(0);
-      setActiveSegmentIndex(0);
 
-      if (audioRef.current) {
-        audioRef.current.pause();
-        audioRef.current.removeAttribute("src");
+      if (!canResume) {
+        setIsPlaying(false);
+        setCurrentTime(0);
+        setSegmentDuration(0);
+        setActiveSegmentIndex(0);
+
+        if (audioRef.current) {
+          audioRef.current.pause();
+          audioRef.current.removeAttribute("src");
+        }
+
+        revokeSegments(segments);
       }
 
-      revokeSegments(segments);
       setMp3File((prev) => {
         if (prev?.url) URL.revokeObjectURL(prev.url);
         return null;
       });
+      setMp3Progress(0);
 
-      const initialSegments: AudioSegment[] = plannedChunks.map((chunk, idx) => ({
-        index: idx,
-        text: chunk,
-        status: idx === 0 ? "loading" : "pending",
-      }));
+      const workingSegments: AudioSegment[] = canResume
+        ? segments.map((s) =>
+            s.status === "error" || s.status === "loading"
+              ? { ...s, status: "pending", error: undefined }
+              : s
+          )
+        : plannedChunks.map((chunk, idx) => ({
+            index: idx,
+            text: chunk,
+            status: idx === 0 ? "loading" : "pending",
+          }));
 
-      setSegments(initialSegments);
+      setSegments([...workingSegments]);
       setIsGenerating(true);
-      saveToHistory(
-        text,
-        mode,
-        mode === "dialogue" ? speakerAVoice : voiceId
-      );
 
-      const workingSegments = [...initialSegments];
+      if (!canResume) {
+        saveToHistory(
+          text,
+          mode,
+          mode === "dialogue" ? speakerAVoice : voiceId
+        );
+      }
+
+      const synthesizeOne = async (idx: number) => {
+        if (generationSessionRef.current !== sessionId) return;
+
+        workingSegments[idx] = {
+          ...workingSegments[idx],
+          status: "loading",
+          error: undefined,
+        };
+        setSegments([...workingSegments]);
+
+        const wavBytes = await synthesizeChunk(workingSegments[idx].text);
+        if (generationSessionRef.current !== sessionId) return;
+
+        const blob = new Blob([wavBytes.slice().buffer], { type: "audio/wav" });
+        const objectUrl = URL.createObjectURL(blob);
+        const durationSec = estimateWavDurationSec(wavBytes);
+
+        workingSegments[idx] = {
+          ...workingSegments[idx],
+          status: "ready",
+          wavBytes,
+          objectUrl,
+          durationSec,
+        };
+        setSegments([...workingSegments]);
+      };
 
       try {
-        for (let i = 0; i < workingSegments.length; i++) {
-          if (generationSessionRef.current !== sessionId) {
-            return;
-          }
-
-          workingSegments[i] = { ...workingSegments[i], status: "loading" };
-          setSegments([...workingSegments]);
-
-          const wavBytes = await synthesizeChunk(workingSegments[i].text);
-          if (generationSessionRef.current !== sessionId) {
-            return;
-          }
-
-          const blob = new Blob([wavBytes.slice().buffer], {
-            type: "audio/wav",
-          });
-          const objectUrl = URL.createObjectURL(blob);
-          const durationSec = estimateWavDurationSec(wavBytes);
-
-          workingSegments[i] = {
-            ...workingSegments[i],
-            status: "ready",
-            wavBytes,
-            objectUrl,
-            durationSec,
-          };
-          setSegments([...workingSegments]);
-
-          if (autoPlay && i === 0) {
+        // Prioritize segment 0 first so playback begins right away
+        if (workingSegments[0] && workingSegments[0].status !== "ready") {
+          await synthesizeOne(0);
+          if (generationSessionRef.current !== sessionId) return;
+          if (autoPlay) {
             await playSegmentByIndex(0, workingSegments);
+          }
+        } else if (autoPlay && workingSegments[0]?.status === "ready" && !isPlaying) {
+          const resumeIdx = Math.min(activeSegmentIndex, workingSegments.length - 1);
+          if (workingSegments[resumeIdx]?.status === "ready") {
+            await playSegmentByIndex(resumeIdx, workingSegments);
           }
         }
 
-        // Encode complete MP3 file for offline listening
+        // Synthesize remaining segments with controlled concurrency of 2
+        const pendingIndices = workingSegments
+          .map((s, idx) => (s.status !== "ready" ? idx : -1))
+          .filter((idx) => idx >= 0);
+
+        let cursor = 0;
+        let firstError: unknown = null;
+
+        const workerLoop = async () => {
+          while (cursor < pendingIndices.length) {
+            if (generationSessionRef.current !== sessionId || firstError) return;
+            const targetIdx = pendingIndices[cursor++];
+            try {
+              await synthesizeOne(targetIdx);
+            } catch (err) {
+              const msg =
+                err instanceof Error
+                  ? err.message
+                  : "Προέκυψε σφάλμα κατά την απόδοση του τμήματος.";
+              workingSegments[targetIdx] = {
+                ...workingSegments[targetIdx],
+                status: "error",
+                error: msg,
+              };
+              setSegments([...workingSegments]);
+              if (!firstError) firstError = err;
+              return;
+            }
+          }
+        };
+
+        const concurrency = Math.min(2, pendingIndices.length);
+        await Promise.all(Array.from({ length: concurrency }, () => workerLoop()));
+
+        if (firstError) {
+          throw firstError;
+        }
+
+        // Encode complete MP3 file in background Web Worker
         if (generationSessionRef.current === sessionId) {
           setIsEncodingMp3(true);
+          setMp3Progress(0);
           const allWav = workingSegments
             .map((s) => s.wavBytes)
             .filter((b): b is Uint8Array => Boolean(b));
-          const mp3Blob = mergeWavClipsToMp3(allWav, 128);
+          const mp3Blob = await encodeClipsToMp3Async(allWav, 128, (pct) => {
+            if (generationSessionRef.current === sessionId) {
+              setMp3Progress(pct);
+            }
+          });
+          if (generationSessionRef.current !== sessionId) return;
           const mp3Url = URL.createObjectURL(mp3Blob);
           const dateSlug = new Date().toISOString().slice(0, 10);
           setMp3File({
@@ -470,11 +558,6 @@ export default function App() {
             ? err.message
             : "Προέκυψε σφάλμα κατά την απόδοση του κειμένου.";
         setErrorMessage(msg);
-        setSegments((prev) =>
-          prev.map((s) =>
-            s.status === "loading" ? { ...s, status: "error", error: msg } : s
-          )
-        );
       } finally {
         if (generationSessionRef.current === sessionId) {
           setIsGenerating(false);
@@ -500,12 +583,20 @@ export default function App() {
   );
 
   const handleStartNarration = useCallback(() => {
-    void runSynthesis(true);
-  }, [runSynthesis]);
+    const hasPartialProgress =
+      segments.length === plannedChunks.length &&
+      segments.some((s) => s.status === "ready") &&
+      segments.some((s) => s.status === "error" || s.status === "pending");
+    void runSynthesis(true, hasPartialProgress);
+  }, [runSynthesis, segments, plannedChunks.length]);
 
   const handleCreateMp3 = useCallback(() => {
-    void runSynthesis(false);
-  }, [runSynthesis]);
+    const hasPartialProgress =
+      segments.length === plannedChunks.length &&
+      segments.some((s) => s.status === "ready") &&
+      segments.some((s) => s.status === "error" || s.status === "pending");
+    void runSynthesis(false, hasPartialProgress);
+  }, [runSynthesis, segments, plannedChunks.length]);
 
   // Handle end of an audio segment -> advance automatically to next segment
   const handleAudioEnded = useCallback(() => {
@@ -989,15 +1080,15 @@ export default function App() {
                     }}
                     placeholder={
                       mode === "dialogue"
-                        ? `Γράψτε ή επικολλήστε τον διάλογο, π.χ.\n${speakerAName}: Καλησπέρα!\n${speakerBName}: Καλώς ήρθες στην ακρόαση.`
-                        : "Επικολλήστε ή πληκτρολογήστε εδώ το κείμενο που θέλετε να ακούσετε..."
+                        ? `Γράψτε ή επικολλήστε τον διάλογο (έως 5.000+ λέξεις), π.χ.\n${speakerAName}: Καλησπέρα!\n${speakerBName}: Καλώς ήρθες στην ακρόαση.`
+                        : "Επικολλήστε ή πληκτρολογήστε εδώ το κείμενο που θέλετε να ακούσετε (υποστήριξη μεγάλων κειμένων 5.000+ λέξεων)..."
                     }
                     aria-label="Κείμενο προς φωνητική ανάγνωση"
                     className="w-full min-h-[420px] p-6 md:p-8 font-serif text-[18px] leading-[1.75] text-slate-900 placeholder:text-slate-400 resize-y focus:outline-none"
                   />
                 </div>
               ) : (
-                <div className="rounded-2xl border border-slate-200 bg-slate-50/40 p-6 md:p-8 min-h-[420px]">
+                <div className="rounded-2xl border border-slate-200 bg-slate-50/40 p-6 md:p-8 min-h-[420px] max-h-[640px] overflow-y-auto">
                   {plannedChunks.length === 0 ? (
                     <div className="h-[340px] flex flex-col items-center justify-center text-center">
                       <p className="font-serif text-lg text-slate-600">
@@ -1019,10 +1110,12 @@ export default function App() {
                           segments.length > 0 && idx === activeSegmentIndex;
                         const isReady = seg?.status === "ready";
                         const isLoading = seg?.status === "loading";
+                        const isError = seg?.status === "error";
 
                         return (
                           <div
                             key={idx}
+                            ref={isActive ? activeParagraphRef : null}
                             onClick={() => {
                               if (isReady) {
                                 void playSegmentByIndex(idx, segments);
@@ -1042,6 +1135,8 @@ export default function App() {
                             className={`rounded-xl p-4 transition-colors ${
                               isActive
                                 ? "bg-blue-50/80 ring-1 ring-blue-200 text-slate-950"
+                                : isError
+                                ? "bg-red-50/70 ring-1 ring-red-200 text-slate-800"
                                 : isReady
                                 ? "hover:bg-white text-slate-700 cursor-pointer"
                                 : "text-slate-600"
@@ -1052,7 +1147,9 @@ export default function App() {
                                 Τμήμα {idx + 1} / {plannedChunks.length}
                               </span>
                               <span>
-                                {isLoading
+                                {isError
+                                  ? "Σφάλμα σύνθεσης"
+                                  : isLoading
                                   ? "Γίνεται φωνητική απόδοση..."
                                   : isActive && isPlaying
                                   ? "Αναπαραγωγή"
@@ -1249,13 +1346,55 @@ export default function App() {
                   </div>
                 </div>
 
+                {/* Synthesis & Encoding Progress for Large Texts */}
+                {isGenerating && segments.length > 1 && (
+                  <div className="mt-4 pt-3 border-t border-slate-200">
+                    <div className="flex items-center justify-between text-xs text-slate-600 mb-1.5 font-mono tabular-nums">
+                      <span>Πρόοδος σύνθεσης</span>
+                      <span>
+                        {readyClips.length} / {segments.length} τμήματα
+                      </span>
+                    </div>
+                    <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-blue-600 transition-all duration-300"
+                        style={{
+                          width: `${Math.round(
+                            (readyClips.length / segments.length) * 100
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Resume Button if Partially Failed */}
+                {!isGenerating &&
+                  segments.length > 0 &&
+                  segments.some((s) => s.status === "error") && (
+                    <div className="mt-4 pt-3 border-t border-slate-200 flex items-center justify-between gap-3">
+                      <span className="text-xs text-red-700">
+                        Διακόπηκε στο τμήμα{" "}
+                        {segments.findIndex((s) => s.status === "error") + 1} από{" "}
+                        {segments.length}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleStartNarration}
+                        className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors whitespace-nowrap"
+                      >
+                        Συνέχεια σύνθεσης
+                      </button>
+                    </div>
+                  )}
+
                 {/* Offline MP3 Ready Bar */}
                 {(mp3File || isEncodingMp3) && (
                   <div className="mt-4 pt-4 border-t border-slate-200 flex items-center justify-between gap-3">
                     <div className="min-w-0">
                       <p className="text-xs font-semibold text-slate-900">
                         {isEncodingMp3
-                          ? "Κωδικοποίηση αρχείου MP3..."
+                          ? `Κωδικοποίηση αρχείου MP3 (${mp3Progress}%)...`
                           : "Έτοιμο για ακρόαση χωρίς ίντερνετ"}
                       </p>
                       {mp3File && (

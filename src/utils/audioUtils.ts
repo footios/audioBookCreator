@@ -189,6 +189,74 @@ export function mergeWavClipsToMp3(clips: Uint8Array[], kbps = 128): Blob {
   return new Blob(mp3Chunks, { type: "audio/mpeg" });
 }
 
+export function encodeClipsToMp3Async(
+  clips: Uint8Array[],
+  kbps = 128,
+  onProgress?: (percent: number) => void
+): Promise<Blob> {
+  if (clips.length === 0) {
+    return Promise.resolve(new Blob([], { type: "audio/mpeg" }));
+  }
+
+  const parsed = clips.map(extractWavInfo);
+  const { sampleRate, numChannels } = parsed[0];
+  const totalBytes = parsed.reduce((acc, p) => acc + p.pcmData.length, 0);
+  const evenTotalBytes = totalBytes - (totalBytes % 2);
+
+  const mergedPcmBytes = new Uint8Array(evenTotalBytes);
+  let offset = 0;
+  for (const clip of parsed) {
+    const remaining = evenTotalBytes - offset;
+    if (remaining <= 0) break;
+    const sliceLen = Math.min(clip.pcmData.length, remaining);
+    mergedPcmBytes.set(clip.pcmData.subarray(0, sliceLen), offset);
+    offset += sliceLen;
+  }
+
+  if (typeof Worker !== "undefined") {
+    return new Promise((resolve) => {
+      try {
+        const worker = new Worker(
+          new URL("../workers/mp3Encoder.worker.ts", import.meta.url),
+          { type: "module" }
+        );
+        worker.onmessage = (
+          e: MessageEvent<
+            | { type: "progress"; progress: number }
+            | { type: "done"; blob: Blob }
+          >
+        ) => {
+          if (e.data.type === "progress") {
+            onProgress?.(e.data.progress);
+          } else if (e.data.type === "done") {
+            onProgress?.(100);
+            worker.terminate();
+            resolve(e.data.blob);
+          }
+        };
+        worker.onerror = () => {
+          worker.terminate();
+          resolve(mergeWavClipsToMp3(clips, kbps));
+        };
+        const transferableBuffer = mergedPcmBytes.buffer;
+        worker.postMessage(
+          {
+            pcmBuffer: transferableBuffer,
+            sampleRate,
+            numChannels,
+            kbps,
+          },
+          [transferableBuffer]
+        );
+      } catch {
+        resolve(mergeWavClipsToMp3(clips, kbps));
+      }
+    });
+  }
+
+  return Promise.resolve(mergeWavClipsToMp3(clips, kbps));
+}
+
 export function formatFileSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 KB";
   if (bytes < 1024 * 1024) {
@@ -198,10 +266,10 @@ export function formatFileSize(bytes: number): string {
 }
 
 /**
- * Splits long text into natural paragraph-sized chunks (~900 chars max per chunk)
- * for smooth incremental synthesis and synchronized reading highlight.
+ * Splits long text into natural paragraph-sized chunks (~1,750 chars max per chunk)
+ * so 5,000+ words synthesize cleanly in ~20-24 requests with synchronized reading.
  */
-export function splitTextIntoChunks(rawText: string, maxChunkChars = 900): string[] {
+export function splitTextIntoChunks(rawText: string, maxChunkChars = 1750): string[] {
   const paragraphs = rawText
     .split(/\n\s*\n+/)
     .map((p) => p.trim())
@@ -211,12 +279,24 @@ export function splitTextIntoChunks(rawText: string, maxChunkChars = 900): strin
 
   for (const paragraph of paragraphs) {
     if (paragraph.length <= maxChunkChars) {
-      chunks.push(paragraph);
+      // Group very short consecutive paragraphs together if both fit comfortably?
+      // Keeping each paragraph as its own block preserves exact visual paragraph sync,
+      // unless there are tiny single-line fragments under 140 chars.
+      const prev = chunks[chunks.length - 1];
+      if (
+        prev &&
+        prev.length < 220 &&
+        prev.length + paragraph.length + 2 <= maxChunkChars
+      ) {
+        chunks[chunks.length - 1] = `${prev}\n\n${paragraph}`;
+      } else {
+        chunks.push(paragraph);
+      }
       continue;
     }
 
-    // Split overly long paragraph along sentence boundaries (Greek/Latin punctuation)
-    const sentences = paragraph.match(/[^.!;·\n]+[.!;·\n]*/g) || [paragraph];
+    // Split overly long paragraph along lines or sentence boundaries (Greek/Latin punctuation)
+    const sentences = paragraph.match(/[^.!;·\n]+(?:[.!;·\n]+|$)/g) || [paragraph];
     let current = "";
     for (const sentence of sentences) {
       const trimmed = sentence.trim();
@@ -228,11 +308,15 @@ export function splitTextIntoChunks(rawText: string, maxChunkChars = 900): strin
         if (trimmed.length <= maxChunkChars) {
           current = trimmed;
         } else {
-          // Hard split if a single sentence exceeds maxChunkChars
-          for (let i = 0; i < trimmed.length; i += maxChunkChars) {
-            chunks.push(trimmed.slice(i, i + maxChunkChars));
+          // Hard split on word boundaries if a single sentence exceeds maxChunkChars
+          let remaining = trimmed;
+          while (remaining.length > maxChunkChars) {
+            let cut = remaining.lastIndexOf(" ", maxChunkChars);
+            if (cut < maxChunkChars * 0.5) cut = maxChunkChars;
+            chunks.push(remaining.slice(0, cut).trim());
+            remaining = remaining.slice(cut).trim();
           }
-          current = "";
+          current = remaining;
         }
       }
     }
@@ -240,6 +324,38 @@ export function splitTextIntoChunks(rawText: string, maxChunkChars = 900): strin
   }
 
   return chunks;
+}
+
+export function splitDialogueTurnsIntoChunks(
+  rawText: string,
+  speakerA: string,
+  speakerB: string,
+  maxTurns = 12,
+  maxChars = 1750
+): string[] {
+  const turns = parseDialogueTurns(rawText, speakerA, speakerB);
+  const groups: string[] = [];
+  let currentLines: string[] = [];
+  let currentLen = 0;
+
+  for (const turn of turns) {
+    const line = `${turn.speaker}: ${turn.text}`;
+    if (
+      currentLines.length > 0 &&
+      (currentLines.length >= maxTurns || currentLen + line.length + 1 > maxChars)
+    ) {
+      groups.push(currentLines.join("\n"));
+      currentLines = [];
+      currentLen = 0;
+    }
+    currentLines.push(line);
+    currentLen += line.length + 1;
+  }
+
+  if (currentLines.length > 0) {
+    groups.push(currentLines.join("\n"));
+  }
+  return groups;
 }
 
 export function parseDialogueTurns(

@@ -3,7 +3,7 @@ import type { SampleText, StylePreset, VoiceOption } from "../types/tts";
 export const VOICE_OPTIONS: VoiceOption[] = [
   {
     id: "Kore",
-    greekName: "Κόρη",
+    greekName: "Ελένη",
     timbre: "Καθαρή, θερμή γυναικεία φωνή",
     bestFor: "Λογοτεχνία, δοκίμια και ήρεμη αφήγηση",
     previewLine:
@@ -11,7 +11,7 @@ export const VOICE_OPTIONS: VoiceOption[] = [
   },
   {
     id: "Charon",
-    greekName: "Χάρων",
+    greekName: "Θεοχάρης",
     timbre: "Βαθιά, σταθερή ανδρική φωνή",
     bestFor: "Ντοκιμαντέρ, άρθρα γνώμης και ιστορικά κείμενα",
     previewLine:
@@ -19,7 +19,7 @@ export const VOICE_OPTIONS: VoiceOption[] = [
   },
   {
     id: "Zephyr",
-    greekName: "Ζέφυρος",
+    greekName: "Γιώργος",
     timbre: "Φωτεινή, εκφραστική φωνή",
     bestFor: "Δημοσιογραφία, podcasts και σύγχρονα κείμενα",
     previewLine:
@@ -27,7 +27,7 @@ export const VOICE_OPTIONS: VoiceOption[] = [
   },
   {
     id: "Puck",
-    greekName: "Πακ",
+    greekName: "Γιάννης",
     timbre: "Ζωντανή, ευέλικτη φωνή",
     bestFor: "Διαλόγους, αφηγήσεις και εκπαιδευτικό υλικό",
     previewLine:
@@ -35,7 +35,7 @@ export const VOICE_OPTIONS: VoiceOption[] = [
   },
   {
     id: "Fenrir",
-    greekName: "Φένριρ",
+    greekName: "Κώστας",
     timbre: "Επιβλητική, θεατρική φωνή",
     bestFor: "Ποίηση, μονόλογους και δραματική ανάγνωση",
     previewLine:
